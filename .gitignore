@@ -1,0 +1,36 @@
+# Python caches & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & packaging outputs
+build/
+dist/
+*.spec
+*.exe
+
+# Personal configuration, runtime logs, archive history & local secrets
+# (Never commit personal paths, vault contents, logs, or private configs!)
+config.json
+history.json
+logs/
+*.log
+.ipc_*.json
+data/
+
+# Test & IDE artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+.vscode/
+.idea/
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini

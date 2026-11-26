@@ -1,0 +1,6 @@
+# Runtime dependencies: NONE!
+# PersonalKnowledgeAssistant V1.0 uses only the Python 3.10+ standard library
+# (tkinter, ctypes, json, pathlib, logging, etc.) and native Windows Win32 APIs
+# to achieve ultra-low memory usage (<30 MB) and near-0% idle CPU.
+#
+# For development, testing, and Windows exe packaging, see requirements-dev.txt.

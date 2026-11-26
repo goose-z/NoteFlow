@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "vault_path": "",
+  "hotkeys": {
+    "index": "Ctrl+Alt+K",
+    "archive": "Ctrl+Alt+G"
+  },
+  "excluded_top_dirs": [
+    "99 附件资源",
+    "attachments",
+    "assets",
+    "templates"
+  ],
+  "options": {
+    "index_always_on_top": true,
+    "copy_trailing_space": true,
+    "relative_link_policy": "warn_and_skip",
+    "max_history_batches": 50
+  },
+  "groups": {
+    "01": {
+      "name": "01 Projects",
+      "display_name": "Projects",
+      "next_seq": 3,
+      "status": "active"
+    },
+    "02": {
+      "name": "02 Knowledge",
+      "display_name": "Knowledge",
+      "next_seq": 3,
+      "status": "active"
+    }
+  },
+  "categories": {
+    "0101": {
+      "code": "0101",
+      "group_prefix": "01",
+      "parent_dir": "01 Projects",
+      "sub_dir": "Coursework",
+      "rel_path": "01 Projects/Coursework",
+      "status": "active",
+      "created_at": "2026-01-01T00:00:00",
+      "updated_at": "2026-01-01T00:00:00"
+    },
+    "0102": {
+      "code": "0102",
+      "group_prefix": "01",
+      "parent_dir": "01 Projects",
+      "sub_dir": "Career",
+      "rel_path": "01 Projects/Career",
+      "status": "active",
+      "created_at": "2026-01-01T00:00:00",
+      "updated_at": "2026-01-01T00:00:00"
+    },
+    "0201": {
+      "code": "0201",
+      "group_prefix": "02",
+      "parent_dir": "02 Knowledge",
+      "sub_dir": "Computer Science",
+      "rel_path": "02 Knowledge/Computer Science",
+      "status": "active",
+      "created_at": "2026-01-01T00:00:00",
+      "updated_at": "2026-01-01T00:00:00"
+    },
+    "0202": {
+      "code": "0202",
+      "group_prefix": "02",
+      "parent_dir": "02 Knowledge",
+      "sub_dir": "Cloud & Networking",
+      "rel_path": "02 Knowledge/Cloud & Networking",
+      "status": "active",
+      "created_at": "2026-01-01T00:00:00",
+      "updated_at": "2026-01-01T00:00:00"
+    }
+  },
+  "used_codes": [
+    "0101",
+    "0102",
+    "0201",
+    "0202"
+  ]
+}

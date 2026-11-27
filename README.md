@@ -154,7 +154,7 @@ python tests/test_resources.py --exe "dist\个人知识库助手\个人知识库
 .\build.bat
 ```
 
-打包产物位于 `dist\个人知识库助手\个人知识库助手.exe`（采用 `--onedir` 单进程模式，规避 `--onefile` 双进程自解压开销与启动延迟）。发布到 GitHub Releases 时，将整个 `dist\个人知识库助手\` 文件夹压缩为 `PersonalKnowledgeAssistant-v1.0.0-win64.zip` 上传即可。
+打包产物位于 `dist\个人知识库助手\个人知识库助手.exe`（采用 `--onedir` 单进程模式，规避 `--onefile` 双进程自解压开销与启动延迟）。重新打包前请先从系统托盘右键退出正在运行的程序（[build.py](build.py) 已内置运行占用检测与构建完整性校验）。发布到 GitHub Releases 时，将整个 `dist\个人知识库助手\` 文件夹压缩为 `PersonalKnowledgeAssistant-v1.0.0-win64.zip` 上传即可。
 
 ---
 

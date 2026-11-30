@@ -7,15 +7,16 @@ defaults, and vault / relative-link safety configuration.
 
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from pka import APP_NAME
-from pka.core.config_store import DEFAULT_HOTKEYS, load_config, save_config
+from pka.core.config_store import DEFAULT_HOTKEYS, load_config, update_config
 from pka.core.directory_manager import sync_directories
-from pka.desktop.hotkeys import format_tk_keysym, parse_hotkey
+from pka.desktop.hotkeys import format_tk_keysym, get_current_win_modifiers, parse_hotkey
 from pka.desktop.ipc import (
     IPC_CMD_APPLY_HOTKEYS,
     IPC_CMD_RELOAD_CONFIG,
@@ -73,17 +74,27 @@ def _build_settings_window(win: tk.Tk | tk.Toplevel, data_dir: Path) -> None:
         entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 8))
 
         def on_keypress(event: tk.Event[Any]) -> str:
-            if event.keysym in ("BackSpace", "Delete"):
+            win_mods = get_current_win_modifiers() if sys.platform == "win32" else None
+            has_mods = bool(win_mods) if win_mods is not None else bool(int(event.state) & (0x0001 | 0x0004 | 0x0008 | 0x20000))
+            if event.keysym == "Escape" and not has_mods:
+                win.destroy()
+                return "break"
+            if event.keysym in ("BackSpace", "Delete") and not has_mods:
                 var.set("")
                 return "break"
-            combo = format_tk_keysym(int(event.state), event.keysym)
+            combo = format_tk_keysym(
+                int(event.state),
+                event.keysym,
+                keycode=getattr(event, "keycode", None),
+                win_modifiers=win_mods,
+            )
             if combo:
                 var.set(combo)
                 status_label.configure(bg=BG_MAIN, fg=FG_MUTED)
                 status_var.set(f"已录制组合键：{combo}（点击「保存并立即生效」应用）")
             else:
                 status_label.configure(bg=BG_MAIN, fg=FG_MUTED)
-                status_var.set("请同时按下修饰键（Ctrl / Alt / Shift）与主键")
+                status_var.set("请同时按下修饰键（Ctrl / Alt / Shift / Win）与主键")
             return "break"
 
         entry.bind("<KeyPress>", on_keypress)
@@ -192,23 +203,25 @@ def _build_settings_window(win: tk.Tk | tk.Toplevel, data_dir: Path) -> None:
             show_status("分类索引快捷键与执行归档快捷键不能相同。", False)
             return
 
-        # Save non-hotkey options first
-        latest = load_config(data_dir)
-        vault_changed = latest.get("vault_path") != vault_str
-        latest["vault_path"] = vault_str
-        latest.setdefault("options", {})["copy_trailing_space"] = bool(trailing_var.get())
-        latest["options"]["relative_link_policy"] = reverse_policy.get(policy_var.get(), "warn_and_skip")
+        # Save non-hotkey options atomically under lock so concurrent UI edits are never lost
+        vault_changed_box = {"changed": False}
 
-        if vault_changed:
-            # Switching vault keeps old history separate and scans new vault cleanly
-            latest["groups"] = {}
-            latest["categories"] = {}
-            latest["used_codes"] = []
-            sync_directories(latest)
+        def _apply_options(latest: dict[str, Any]) -> None:
+            vault_changed = latest.get("vault_path") != vault_str
+            vault_changed_box["changed"] = vault_changed
+            latest["vault_path"] = vault_str
+            latest.setdefault("options", {})["copy_trailing_space"] = bool(trailing_var.get())
+            latest["options"]["relative_link_policy"] = reverse_policy.get(policy_var.get(), "warn_and_skip")
+            if vault_changed:
+                # Switching vault keeps old history separate and scans new vault cleanly
+                latest["groups"] = {}
+                latest["categories"] = {}
+                latest["used_codes"] = []
+                sync_directories(latest)
 
         # If daemon is running, apply hotkeys atomically on the daemon's Win32 message thread
         if find_daemon_hwnd(data_dir):
-            save_config(latest, data_dir)
+            update_config(data_dir, _apply_options)
             ok, reply = send_daemon_command(
                 data_dir,
                 IPC_CMD_APPLY_HOTKEYS,
@@ -223,14 +236,17 @@ def _build_settings_window(win: tk.Tk | tk.Toplevel, data_dir: Path) -> None:
                 index_var.set(refreshed.get("hotkeys", {}).get("index", DEFAULT_HOTKEYS["index"]))
                 archive_var.set(refreshed.get("hotkeys", {}).get("archive", DEFAULT_HOTKEYS["archive"]))
                 return
-            if vault_changed:
+            if vault_changed_box["changed"]:
                 send_daemon_command(data_dir, IPC_CMD_RELOAD_CONFIG, expect_reply=False)
             index_var.set(p_idx.canonical)
             archive_var.set(p_arc.canonical)
             show_status(f"✓ 已保存并立即生效（索引：{p_idx.canonical}，归档：{p_arc.canonical}）", True)
         else:
-            latest["hotkeys"] = {"index": p_idx.canonical, "archive": p_arc.canonical}
-            save_config(latest, data_dir)
+            def _apply_all(latest: dict[str, Any]) -> None:
+                _apply_options(latest)
+                latest["hotkeys"] = {"index": p_idx.canonical, "archive": p_arc.canonical}
+
+            update_config(data_dir, _apply_all)
             index_var.set(p_idx.canonical)
             archive_var.set(p_arc.canonical)
             show_status("✓ 设置已保存到本地配置文件（启动后台程序后自动生效）。", True)

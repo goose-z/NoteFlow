@@ -13,18 +13,25 @@ from __future__ import annotations
 import ctypes
 import gc
 import json
+import logging
 import os
+import queue
 import subprocess
 import sys
+import threading
+import traceback
+from collections.abc import Callable
 from ctypes import wintypes
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 from pka import APP_NAME
 from pka.core.archiver import archive_vault_root
-from pka.core.config_store import is_vault_configured, load_config, save_config
+from pka.core.config_store import is_vault_configured, load_config, save_config, update_config
 from pka.core.directory_manager import sync_directories
 from pka.core.history import HistoryStore
+from pka.core.paths import data_file_lock, get_logs_dir
 from pka.desktop.hotkeys import HOTKEY_ID_ARCHIVE, HOTKEY_ID_INDEX, HotkeyManager
 from pka.desktop.icon_gen import ensure_app_icon
 from pka.desktop.ipc import (
@@ -36,7 +43,9 @@ from pka.desktop.ipc import (
     IPC_CMD_SHUTDOWN,
     IPC_CMD_UNDO_LAST,
     WM_COPYDATA,
+    cleanup_stale_ipc_replies,
     daemon_window_class,
+    write_ipc_reply,
 )
 from pka.desktop.notification import (
     NIIF_INFO,
@@ -53,6 +62,8 @@ WM_COMMAND = 0x0111
 WM_HOTKEY = 0x0312
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
+WM_APP = 0x8000
+WM_APP_NOTIFY = WM_APP + 1
 
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
@@ -240,11 +251,35 @@ def _setup_win32_apis():
     user32.GetCursorPos.restype = wintypes.BOOL
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
 
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
     return user32, shell32, kernel32
+
+
+def _log_daemon_error(data_dir: Path, context: str, exc: BaseException) -> None:
+    """Write unexpected daemon exceptions to a bounded rotating log (on-demand)."""
+    try:
+        log_file = get_logs_dir(data_dir) / "daemon_error.log"
+        logger = logging.getLogger(f"pka.daemon_error.{log_file}")
+        logger.setLevel(logging.ERROR)
+        logger.propagate = False
+        handler = RotatingFileHandler(log_file, maxBytes=512_000, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+        try:
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            logger.error("Daemon error in %s: %s\n%s", context, exc, tb.rstrip())
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+    except Exception:
+        pass
 
 
 def _resolve_icon_path(data_dir: Path) -> Path:
@@ -295,6 +330,11 @@ class TrayDaemon:
         self.hotkeys: HotkeyManager | None = None
         self.config: dict[str, Any] = load_config(data_dir)
         self._ui_procs: dict[str, subprocess.Popen[Any]] = {}
+        self._ui_lock = threading.Lock()
+        self._task_lock = threading.Lock()
+        self._active_task: str | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._notify_queue: queue.Queue[tuple[str, str, int, bool]] = queue.Queue()
 
     def _trim_memory(self) -> None:
         gc.collect()
@@ -369,35 +409,36 @@ class TrayDaemon:
         return bool(self.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
 
     def _spawn_ui(self, mode: str, wait: bool = False, extra_args: list[str] | None = None) -> int:
-        # Clean up finished child handles first
-        existing = self._ui_procs.get(mode)
-        if existing is not None and existing.poll() is None:
-            # Window already open: bring it to foreground by title or let single-window check handle it
-            title_map = {
-                "index": "个人知识库分类索引",
-                "settings": f"{APP_NAME} - 快捷键与设置",
-                "history": f"{APP_NAME} - 归档记录与详情",
-                "wizard": f"{APP_NAME} - 首次配置向导",
-                "rename": f"{APP_NAME} - 目录变化确认",
-            }
-            win_title = title_map.get(mode)
-            if win_title:
-                self.user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-                self.user32.FindWindowW.restype = wintypes.HWND
-                self.user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-                self.user32.ShowWindow.restype = wintypes.BOOL
-                existing_hwnd = self.user32.FindWindowW(None, win_title)
-                if existing_hwnd:
-                    self.user32.ShowWindow(existing_hwnd, 9)  # SW_RESTORE
-                    self.user32.SetForegroundWindow(existing_hwnd)
-                    return 0
+        title_map = {
+            "index": "个人知识库分类索引",
+            "settings": f"{APP_NAME} - 快捷键与设置",
+            "history": f"{APP_NAME} - 归档记录与详情",
+            "wizard": f"{APP_NAME} - 首次配置向导",
+            "rename": f"{APP_NAME} - 目录变化确认",
+        }
+        with self._ui_lock:
+            existing = self._ui_procs.get(mode)
+            if existing is not None and existing.poll() is None:
+                win_title = title_map.get(mode)
+                if win_title:
+                    existing_hwnd = self.user32.FindWindowW(None, win_title)
+                    if existing_hwnd:
+                        self.user32.ShowWindow(existing_hwnd, 9)  # SW_RESTORE
+                        self.user32.SetForegroundWindow(existing_hwnd)
+                        return 0
 
-        cmd = _build_ui_subprocess_cmd(mode, self.data_dir, extra_args=extra_args)
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.Popen(cmd, creationflags=creationflags)
+            cmd = _build_ui_subprocess_cmd(mode, self.data_dir, extra_args=extra_args)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(cmd, creationflags=creationflags)
+            self._ui_procs[mode] = proc
+
         if wait:
-            return proc.wait()
-        self._ui_procs[mode] = proc
+            try:
+                return proc.wait()
+            finally:
+                with self._ui_lock:
+                    if self._ui_procs.get(mode) is proc:
+                        self._ui_procs.pop(mode, None)
         return 0
 
     def _register_configured_hotkeys(self) -> tuple[bool, str]:
@@ -407,21 +448,81 @@ class TrayDaemon:
         arc = hk.get("archive", "Ctrl+Alt+G")
         ok, err, canonical = self.hotkeys.apply_pair(idx, arc)
         if ok:
-            self.config["hotkeys"] = canonical
-            save_config(self.config, self.data_dir)
+            self.config = update_config(
+                self.data_dir,
+                lambda cfg: cfg.__setitem__("hotkeys", canonical),
+            )
             self._update_tray_tooltip()
         return ok, err
 
-    def _refresh_directories(self, prompt_on_ambiguous: bool = True, notify_changes: bool = False) -> None:
-        self.config = load_config(self.data_dir)
-        if not is_vault_configured(self.config):
+    def _post_notification(
+        self,
+        title: str,
+        message: str,
+        icon_flag: int = NIIF_INFO,
+        trim_after: bool = False,
+    ) -> None:
+        """Thread-safe notification dispatch onto the Win32 message-loop thread."""
+        if self.hwnd:
+            self._notify_queue.put((title, message, icon_flag, trim_after))
+            self.user32.PostMessageW(self.hwnd, WM_APP_NOTIFY, 0, 0)
+
+    def _start_async_task(self, task_label: str, fn: Callable[[], None]) -> bool:
+        """Run a potentially blocking task on an on-demand short-lived worker thread.
+
+        Keeps the Win32 WndProc message loop completely non-blocking while
+        preserving zero idle background threads and ~0% idle CPU.
+        """
+        if not self._task_lock.acquire(blocking=False):
+            busy_label = self._active_task or "后台任务"
+            self._post_notification(
+                APP_NAME,
+                f"正在执行「{busy_label}」，请等待完成后重试。",
+                NIIF_INFO,
+            )
+            return False
+
+        self._active_task = task_label
+
+        def _runner() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                _log_daemon_error(self.data_dir, task_label, exc)
+                self._post_notification(APP_NAME, f"{task_label}发生异常：{exc}", NIIF_WARNING, trim_after=True)
+            finally:
+                self._active_task = None
+                self._task_lock.release()
+
+        worker = threading.Thread(target=_runner, name=f"pka-worker-{task_label}", daemon=True)
+        self._worker_thread = worker
+        worker.start()
+        return True
+
+    def _sync_directories_locked(self) -> tuple[dict[str, Any], Any]:
+        with data_file_lock(self.data_dir, "config"):
+            cfg = load_config(self.data_dir)
+            if not is_vault_configured(cfg):
+                return cfg, None
+            report = sync_directories(cfg)
+            if report.changed:
+                save_config(cfg, self.data_dir)
+            return cfg, report
+
+    def _refresh_directories(
+        self,
+        prompt_on_ambiguous: bool = True,
+        notify_changes: bool = False,
+        from_worker: bool = False,
+    ) -> None:
+        cfg, report = self._sync_directories_locked()
+        if report is None:
             return
-        report = sync_directories(self.config)
-        if report.changed:
-            save_config(self.config, self.data_dir)
         if report.has_pending_confirmations and prompt_on_ambiguous:
             self._spawn_ui("rename", wait=True)
-            self.config = load_config(self.data_dir)
+            cfg = load_config(self.data_dir)
+        if not from_worker:
+            self.config = cfg
         if notify_changes:
             if report.added or report.retired:
                 msg = f"目录刷新完成：新增 {len(report.added)} 个分类，停用 {len(report.retired)} 个旧编号。"
@@ -429,35 +530,46 @@ class TrayDaemon:
                 msg = "检测到目录结构变动，已更新确认结果。"
             else:
                 msg = "目录结构已是最新，无新增或变更分类。"
-            self.show_notification(APP_NAME, msg, NIIF_INFO)
+            if from_worker:
+                self._post_notification(APP_NAME, msg, NIIF_INFO, trim_after=True)
+            else:
+                self.show_notification(APP_NAME, msg, NIIF_INFO)
 
-    def _trigger_archive(self) -> None:
-        self.config = load_config(self.data_dir)
-        if not is_vault_configured(self.config):
-            self.show_notification(APP_NAME, "尚未配置有效的知识库目录，请先完成配置向导。", NIIF_WARNING)
+    def _run_archive_task(self) -> None:
+        cfg, report = self._sync_directories_locked()
+        if report is None:
+            self._post_notification(APP_NAME, "尚未配置有效的知识库目录，请先完成配置向导。", NIIF_WARNING)
             self._spawn_ui("wizard")
             return
 
-        # Per spec: refresh directories on archive trigger
-        report = sync_directories(self.config)
-        if report.changed:
-            save_config(self.config, self.data_dir)
         if report.has_pending_confirmations:
             # Ask user explicitly before moving files; unaffected categories still work even if dismissed
             self._spawn_ui("rename", wait=True)
-            self.config = load_config(self.data_dir)
+            cfg = load_config(self.data_dir)
 
-        result = archive_vault_root(self.config, self.data_dir)
+        result = archive_vault_root(cfg, self.data_dir)
         title, body, flag = format_archive_notification(result)
-        self.show_notification(title, body, flag)
-        self._trim_memory()
+        self._post_notification(title, body, flag, trim_after=True)
 
-    def _trigger_undo_last(self) -> None:
-        store = HistoryStore(self.data_dir)
+    def _run_undo_last_task(self) -> None:
+        cfg = load_config(self.data_dir)
+        max_batches = int(cfg.get("options", {}).get("max_history_batches", 50))
+        store = HistoryStore(self.data_dir, max_batches=max_batches)
         undo_res = store.undo_batch()
         title, body, flag = format_undo_notification(undo_res)
-        self.show_notification(title, body, flag)
-        self._trim_memory()
+        self._post_notification(title, body, flag, trim_after=True)
+
+    def _trigger_archive(self) -> bool:
+        return self._start_async_task("归档笔记", self._run_archive_task)
+
+    def _trigger_undo_last(self) -> bool:
+        return self._start_async_task("撤销归档", self._run_undo_last_task)
+
+    def _trigger_refresh_directories(self) -> bool:
+        return self._start_async_task(
+            "刷新目录",
+            lambda: self._refresh_directories(prompt_on_ambiguous=True, notify_changes=True, from_worker=True),
+        )
 
     def _open_vault_folder(self) -> None:
         vault = self.config.get("vault_path", "")
@@ -517,7 +629,7 @@ class TrayDaemon:
         elif cmd_id == MENU_OPEN_HISTORY:
             self._spawn_ui("history")
         elif cmd_id == MENU_REFRESH_DIRS:
-            self._refresh_directories(prompt_on_ambiguous=True, notify_changes=True)
+            self._trigger_refresh_directories()
         elif cmd_id == MENU_OPEN_SETTINGS:
             self._spawn_ui("settings")
         elif cmd_id == MENU_TOGGLE_AUTOSTART:
@@ -539,7 +651,6 @@ class TrayDaemon:
         except Exception:
             payload = {}
 
-        reply_path_str = payload.get("_reply_path")
         reply: dict[str, Any] = {"ok": True}
         cmd = int(cds.dwData)
 
@@ -549,9 +660,10 @@ class TrayDaemon:
             arc_combo = str(payload.get("archive", ""))
             ok, err, canonical = self.hotkeys.apply_pair(idx_combo, arc_combo)
             if ok:
-                self.config = load_config(self.data_dir)
-                self.config["hotkeys"] = canonical
-                save_config(self.config, self.data_dir)
+                self.config = update_config(
+                    self.data_dir,
+                    lambda cfg: cfg.__setitem__("hotkeys", canonical),
+                )
                 self._update_tray_tooltip()
                 reply = {"ok": True, "hotkeys": canonical}
             else:
@@ -561,26 +673,22 @@ class TrayDaemon:
             ok, err = self._register_configured_hotkeys()
             reply = {"ok": ok, "error": err}
         elif cmd == IPC_CMD_RUN_ARCHIVE:
-            self._trigger_archive()
-            reply = {"ok": True}
+            accepted = self._trigger_archive()
+            reply = {"ok": True, "accepted": accepted, "busy": not accepted}
         elif cmd == IPC_CMD_OPEN_INDEX:
             self._spawn_ui("index")
             reply = {"ok": True}
         elif cmd == IPC_CMD_UNDO_LAST:
-            self._trigger_undo_last()
-            reply = {"ok": True}
+            accepted = self._trigger_undo_last()
+            reply = {"ok": True, "accepted": accepted, "busy": not accepted}
         elif cmd == IPC_CMD_SHUTDOWN:
             reply = {"ok": True}
             self.user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
         else:
             reply = {"ok": False, "error": f"Unknown IPC command: {cmd}"}
 
-        if reply_path_str:
-            try:
-                p = Path(reply_path_str)
-                p.write_text(json.dumps(reply, ensure_ascii=False), encoding="utf-8")
-            except OSError:
-                pass
+        if "_reply_id" in payload or "_reply_path" in payload:
+            write_ipc_reply(self.data_dir, payload, reply)
         return 1 if reply.get("ok") else 0
 
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
@@ -590,6 +698,21 @@ class TrayDaemon:
                     self._spawn_ui("index")
                 elif wparam == HOTKEY_ID_ARCHIVE:
                     self._trigger_archive()
+                return 0
+
+            if msg == WM_APP_NOTIFY:
+                should_trim = False
+                while True:
+                    try:
+                        title, body, flag, trim_after = self._notify_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    self.show_notification(title, body, flag)
+                    if trim_after:
+                        should_trim = True
+                if should_trim:
+                    self.config = load_config(self.data_dir)
+                    self._trim_memory()
                 return 0
 
             if msg == WM_TRAYICON:
@@ -619,13 +742,15 @@ class TrayDaemon:
                 self._remove_tray_icon()
                 self.user32.PostQuitMessage(0)
                 return 0
-        except Exception:
-            # Never crash the native WndProc callback
-            pass
+        except Exception as exc:
+            # Never crash the native WndProc callback, but log for diagnostics
+            _log_daemon_error(self.data_dir, f"wndproc(msg={msg})", exc)
 
         return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def run(self) -> int:
+        cleanup_stale_ipc_replies(self.data_dir, max_age_seconds=60.0)
+
         # First-launch setup wizard if vault is not configured yet
         self.config = load_config(self.data_dir)
         if not is_vault_configured(self.config):
@@ -689,6 +814,11 @@ class TrayDaemon:
         while self.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             self.user32.TranslateMessage(ctypes.byref(msg))
             self.user32.DispatchMessageW(ctypes.byref(msg))
+
+        worker = self._worker_thread
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=3.0)
+        cleanup_stale_ipc_replies(self.data_dir, max_age_seconds=60.0)
 
         if self._owns_icon and self.hicon:
             self.user32.DestroyIcon(self.hicon)

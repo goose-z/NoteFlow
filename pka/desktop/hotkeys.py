@@ -89,6 +89,88 @@ _EXTRA_KEYS: dict[str, tuple[int, str]] = {
 }
 _KEY_NAME_TO_VK.update(_EXTRA_KEYS)
 
+_VK_TO_KEY_LABEL: dict[int, str] = {}
+for _vk, _label in _KEY_NAME_TO_VK.values():
+    _VK_TO_KEY_LABEL.setdefault(_vk, _label)
+
+_SHIFTED_KEYSYM_TO_BASE: dict[str, str] = {
+    "exclam": "1",
+    "at": "2",
+    "numbersign": "3",
+    "dollar": "4",
+    "percent": "5",
+    "asciicircum": "6",
+    "ampersand": "7",
+    "asterisk": "8",
+    "parenleft": "9",
+    "parenright": "0",
+    "underscore": "-",
+    "plus": "=",
+    "braceleft": "[",
+    "braceright": "]",
+    "colon": ";",
+    "quotedbl": "'",
+    "less": ",",
+    "greater": ".",
+    "question": "/",
+    "bar": "\\",
+    "asciitilde": "`",
+}
+
+_IGNORED_MODIFIER_KEYSYMS: set[str] = {
+    "control_l",
+    "control_r",
+    "alt_l",
+    "alt_r",
+    "shift_l",
+    "shift_r",
+    "win_l",
+    "win_r",
+    "super_l",
+    "super_r",
+    "meta_l",
+    "meta_r",
+    "caps_lock",
+    "num_lock",
+    "scroll_lock",
+}
+
+_IGNORED_MODIFIER_VKS: set[int] = {
+    0x10,  # VK_SHIFT
+    0x11,  # VK_CONTROL
+    0x12,  # VK_MENU
+    0x14,  # VK_CAPITAL
+    0x5B,  # VK_LWIN
+    0x5C,  # VK_RWIN
+    0x90,  # VK_NUMLOCK
+    0x91,  # VK_SCROLL
+    0xA0,  # VK_LSHIFT
+    0xA1,  # VK_RSHIFT
+    0xA2,  # VK_LCONTROL
+    0xA3,  # VK_RCONTROL
+    0xA4,  # VK_LMENU
+    0xA5,  # VK_RMENU
+}
+
+
+def get_current_win_modifiers() -> int:
+    """Query live Windows modifier state via Win32 GetKeyState (immune to NumLock)."""
+    if sys.platform != "win32":
+        return 0
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetKeyState.argtypes = [ctypes.c_int]
+    user32.GetKeyState.restype = ctypes.c_short
+    mods = 0
+    if user32.GetKeyState(0x11) & 0x8000:  # VK_CONTROL
+        mods |= MOD_CONTROL
+    if user32.GetKeyState(0x12) & 0x8000:  # VK_MENU (Alt)
+        mods |= MOD_ALT
+    if user32.GetKeyState(0x10) & 0x8000:  # VK_SHIFT
+        mods |= MOD_SHIFT
+    if (user32.GetKeyState(0x5B) & 0x8000) or (user32.GetKeyState(0x5C) & 0x8000):  # VK_LWIN / VK_RWIN
+        mods |= MOD_WIN
+    return mods
+
 
 @dataclass(frozen=True)
 class ParsedHotkey:
@@ -132,48 +214,63 @@ def parse_hotkey(combo: str) -> ParsedHotkey:
     return ParsedHotkey(modifiers=mods, vk=vk, canonical=canonical)
 
 
-def format_tk_keysym(state: int, keysym: str) -> str | None:
-    """Convert a Tkinter KeyPress event ``(state, keysym)`` to a canonical hotkey string.
+def format_tk_keysym(
+    state: int,
+    keysym: str,
+    keycode: int | None = None,
+    *,
+    win_modifiers: int | None = None,
+    platform: str | None = None,
+) -> str | None:
+    """Convert a Tkinter KeyPress event to a canonical hotkey string.
 
-    Returns None for pure modifier key presses (Control_L, Alt_L, etc.).
+    - Returns ``None`` for pure modifier key presses or combos with no modifiers.
+    - On Windows Tk 8.6, ``state & 0x0008`` is ``NumLock`` (NOT Alt); Alt is
+      ``0x20000``. Prefer ``win_modifiers`` from :func:`get_current_win_modifiers`
+      when recording interactively on Windows to also support ``Win`` combos.
+    - When ``keycode`` (Win32 VK code) is supplied on Windows, resolves physical
+      keys cleanly even when ``Shift`` transforms ``keysym`` (e.g. ``1`` -> ``!``).
     """
+    plat = platform if platform is not None else sys.platform
     low = keysym.lower()
-    if low in {
-        "control_l",
-        "control_r",
-        "alt_l",
-        "alt_r",
-        "shift_l",
-        "shift_r",
-        "win_l",
-        "win_r",
-        "super_l",
-        "super_r",
-        "meta_l",
-        "meta_r",
-        "caps_lock",
-        "num_lock",
-        "scroll_lock",
-    }:
+    if low in _IGNORED_MODIFIER_KEYSYMS:
+        return None
+    if plat == "win32" and keycode is not None and int(keycode) in _IGNORED_MODIFIER_VKS:
         return None
 
-    mods: list[str] = []
-    # Windows Tk state bitmasks: Shift=0x0001, Control=0x0004, Alt=0x20000 (or 0x0008 on some builds)
-    if state & 0x0004:
-        mods.append("Ctrl")
-    if (state & 0x20000) or (state & 0x0008):
-        mods.append("Alt")
-    if state & 0x0001:
-        mods.append("Shift")
+    mod_flags = 0
+    if win_modifiers is not None:
+        mod_flags = int(win_modifiers) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)
+    else:
+        if state & 0x0004:
+            mod_flags |= MOD_CONTROL
+        if plat == "win32":
+            # Windows Tk 8.6: Alt is 0x20000; 0x0008 is Mod1Mask (NumLock)!
+            if state & 0x20000:
+                mod_flags |= MOD_ALT
+        else:
+            if (state & 0x20000) or (state & 0x0008):
+                mod_flags |= MOD_ALT
+        if state & 0x0001:
+            mod_flags |= MOD_SHIFT
 
-    if not mods:
+    if mod_flags == 0:
         return None
 
-    if low not in _KEY_NAME_TO_VK:
+    key_label: str | None = None
+    if plat == "win32" and keycode is not None and int(keycode) in _VK_TO_KEY_LABEL:
+        key_label = _VK_TO_KEY_LABEL[int(keycode)]
+    elif low in _KEY_NAME_TO_VK:
+        _vk, key_label = _KEY_NAME_TO_VK[low]
+    elif low in _SHIFTED_KEYSYM_TO_BASE:
+        base_key = _SHIFTED_KEYSYM_TO_BASE[low]
+        _vk, key_label = _KEY_NAME_TO_VK[base_key]
+
+    if not key_label:
         return None
 
-    _vk, key_label = _KEY_NAME_TO_VK[low]
-    return "+".join(mods + [key_label])
+    mod_labels = [label for flag, label in _CANONICAL_MOD_ORDER if mod_flags & flag]
+    return "+".join(mod_labels + [key_label])
 
 
 class HotkeyManager:

@@ -12,7 +12,13 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-from pka.core.paths import get_history_path, get_last_run_path, get_logs_dir
+from pka.core.paths import (
+    atomic_write_text,
+    data_file_lock,
+    get_history_path,
+    get_last_run_path,
+    get_logs_dir,
+)
 
 
 @dataclass
@@ -47,20 +53,21 @@ def save_last_run(run_data: dict[str, Any], data_dir: Path) -> None:
     """Persist the latest archive run summary for notification click-through."""
     data_dir.mkdir(parents=True, exist_ok=True)
     path = get_last_run_path(data_dir)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(run_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    payload = json.dumps(run_data, ensure_ascii=False, indent=2) + "\n"
+    with data_file_lock(data_dir, "last_run"):
+        atomic_write_text(path, payload)
 
 
 def load_last_run(data_dir: Path) -> dict[str, Any] | None:
     path = get_last_run_path(data_dir)
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
+    with data_file_lock(data_dir, "last_run"):
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return None
 
 
 def append_archive_log(run_data: dict[str, Any], data_dir: Path) -> None:
@@ -139,7 +146,7 @@ class HistoryStore:
         self.max_batches = max(1, int(max_batches))
         self.path = get_history_path(data_dir)
 
-    def load_batches(self) -> list[dict[str, Any]]:
+    def _load_batches_unlocked(self) -> list[dict[str, Any]]:
         if not self.path.is_file():
             return []
         try:
@@ -149,15 +156,15 @@ class HistoryStore:
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return []
 
+    def load_batches(self) -> list[dict[str, Any]]:
+        with data_file_lock(self.data_dir, "history"):
+            return self._load_batches_unlocked()
+
     def _save_batches(self, batches: list[dict[str, Any]]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         trimmed = batches[-self.max_batches :]
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps({"version": 1, "batches": trimmed}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, self.path)
+        payload = json.dumps({"version": 1, "batches": trimmed}, ensure_ascii=False, indent=2) + "\n"
+        atomic_write_text(self.path, payload)
 
     def record_batch(self, vault_path: str, items: list[dict[str, Any]], timestamp: str | None = None) -> dict[str, Any]:
         ts = timestamp or datetime.now().isoformat(timespec="seconds")
@@ -180,9 +187,10 @@ class HistoryStore:
                 for item in items
             ],
         }
-        batches = self.load_batches()
-        batches.append(batch)
-        self._save_batches(batches)
+        with data_file_lock(self.data_dir, "history"):
+            batches = self._load_batches_unlocked()
+            batches.append(batch)
+            self._save_batches(batches)
         return batch
 
     def get_latest_undoable_batch(self) -> dict[str, Any] | None:
@@ -196,110 +204,111 @@ class HistoryStore:
         """Restore files from a specific batch (or latest undoable batch) safely."""
         from pka.core.archiver import check_file_ready, safe_move_no_overwrite
 
-        batches = self.load_batches()
-        target_batch: dict[str, Any] | None = None
+        with data_file_lock(self.data_dir, "history"):
+            batches = self._load_batches_unlocked()
+            target_batch: dict[str, Any] | None = None
 
-        if batch_id is None:
-            for batch in reversed(batches):
-                if not batch.get("undone") and any(not i.get("restored") for i in batch.get("items", [])):
-                    target_batch = batch
-                    break
-        else:
-            for batch in batches:
-                if batch.get("batch_id") == batch_id:
-                    target_batch = batch
-                    break
+            if batch_id is None:
+                for batch in reversed(batches):
+                    if not batch.get("undone") and any(not i.get("restored") for i in batch.get("items", [])):
+                        target_batch = batch
+                        break
+            else:
+                for batch in batches:
+                    if batch.get("batch_id") == batch_id:
+                        target_batch = batch
+                        break
 
-        if target_batch is None:
-            res = UndoResult(message="没有可撤销的归档记录")
-            append_undo_log(res, self.data_dir)
-            return res
+            if target_batch is None:
+                res = UndoResult(message="没有可撤销的归档记录")
+                append_undo_log(res, self.data_dir)
+                return res
 
-        res = UndoResult(batch_id=target_batch["batch_id"])
-        items = target_batch.get("items", [])
+            res = UndoResult(batch_id=target_batch["batch_id"])
+            items = target_batch.get("items", [])
 
-        for item in reversed(items):
-            if item.get("restored"):
-                continue
-            src = Path(item["source_path"])
-            dst = Path(item["target_path"])
+            for item in reversed(items):
+                if item.get("restored"):
+                    continue
+                src = Path(item["source_path"])
+                dst = Path(item["target_path"])
 
-            if not dst.is_file():
-                res.failed.append(
-                    UndoItemResult(
-                        original_name=item["original_name"],
-                        source_path=str(src),
-                        target_path=str(dst),
-                        status="failed",
-                        reason="已归档文件不存在（可能已被手动移动或删除）",
+                if not dst.is_file():
+                    res.failed.append(
+                        UndoItemResult(
+                            original_name=item["original_name"],
+                            source_path=str(src),
+                            target_path=str(dst),
+                            status="failed",
+                            reason="已归档文件不存在（可能已被手动移动或删除）",
+                        )
                     )
-                )
-                continue
+                    continue
 
-            if src.exists():
-                res.failed.append(
-                    UndoItemResult(
-                        original_name=item["original_name"],
-                        source_path=str(src),
-                        target_path=str(dst),
-                        status="failed",
-                        reason="原位置已存在同名文件，为防止覆盖已跳过撤销",
+                if src.exists():
+                    res.failed.append(
+                        UndoItemResult(
+                            original_name=item["original_name"],
+                            source_path=str(src),
+                            target_path=str(dst),
+                            status="failed",
+                            reason="原位置已存在同名文件，为防止覆盖已跳过撤销",
+                        )
                     )
-                )
-                continue
+                    continue
 
-            if not src.parent.is_dir():
-                res.failed.append(
-                    UndoItemResult(
-                        original_name=item["original_name"],
-                        source_path=str(src),
-                        target_path=str(dst),
-                        status="failed",
-                        reason="原始目录不存在，无法恢复",
+                if not src.parent.is_dir():
+                    res.failed.append(
+                        UndoItemResult(
+                            original_name=item["original_name"],
+                            source_path=str(src),
+                            target_path=str(dst),
+                            status="failed",
+                            reason="原始目录不存在，无法恢复",
+                        )
                     )
-                )
-                continue
+                    continue
 
-            ready, busy_reason = check_file_ready(dst, stability_delay=stability_delay)
-            if not ready:
-                res.failed.append(
-                    UndoItemResult(
-                        original_name=item["original_name"],
-                        source_path=str(src),
-                        target_path=str(dst),
-                        status="failed",
-                        reason=busy_reason,
+                ready, busy_reason = check_file_ready(dst, stability_delay=stability_delay)
+                if not ready:
+                    res.failed.append(
+                        UndoItemResult(
+                            original_name=item["original_name"],
+                            source_path=str(src),
+                            target_path=str(dst),
+                            status="failed",
+                            reason=busy_reason,
+                        )
                     )
-                )
-                continue
+                    continue
 
-            try:
-                safe_move_no_overwrite(dst, src)
-                item["restored"] = True
-                res.restored.append(
-                    UndoItemResult(
-                        original_name=item["original_name"],
-                        source_path=str(src),
-                        target_path=str(dst),
-                        status="restored",
+                try:
+                    safe_move_no_overwrite(dst, src)
+                    item["restored"] = True
+                    res.restored.append(
+                        UndoItemResult(
+                            original_name=item["original_name"],
+                            source_path=str(src),
+                            target_path=str(dst),
+                            status="restored",
+                        )
                     )
-                )
-            except OSError as exc:
-                res.failed.append(
-                    UndoItemResult(
-                        original_name=item["original_name"],
-                        source_path=str(src),
-                        target_path=str(dst),
-                        status="failed",
-                        reason=f"恢复文件失败：{exc}",
+                except OSError as exc:
+                    res.failed.append(
+                        UndoItemResult(
+                            original_name=item["original_name"],
+                            source_path=str(src),
+                            target_path=str(dst),
+                            status="failed",
+                            reason=f"恢复文件失败：{exc}",
+                        )
                     )
-                )
 
-        if all(i.get("restored") for i in items):
-            target_batch["undone"] = True
-            target_batch["undone_at"] = datetime.now().isoformat(timespec="seconds")
+            if all(i.get("restored") for i in items):
+                target_batch["undone"] = True
+                target_batch["undone_at"] = datetime.now().isoformat(timespec="seconds")
 
-        self._save_batches(batches)
+            self._save_batches(batches)
 
         if res.restored and not res.failed:
             res.message = f"已撤销 {len(res.restored)} 篇归档文件"

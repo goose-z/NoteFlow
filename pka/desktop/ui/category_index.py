@@ -12,8 +12,9 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
-from pka.core.config_store import is_vault_configured, load_config, save_config
+from pka.core.config_store import is_vault_configured, load_config, save_config, update_config
 from pka.core.directory_manager import get_category_tree, sync_directories
+from pka.core.paths import data_file_lock
 from pka.desktop.ipc import IPC_CMD_RUN_ARCHIVE, send_daemon_command
 from pka.desktop.ui.rename_dialog import show_rename_dialog
 from pka.desktop.ui.theme import (
@@ -53,10 +54,13 @@ def run_category_index_ui(data_dir: Path) -> int:
     ttk.Label(title_row, text="个人知识库分类索引", style="Title.TLabel").pack(side=tk.LEFT)
 
     def on_toggle_topmost() -> None:
+        nonlocal config
         val = topmost_var.get()
         root.attributes("-topmost", val)
-        config.setdefault("options", {})["index_always_on_top"] = val
-        save_config(config, data_dir)
+        config = update_config(
+            data_dir,
+            lambda cfg: cfg.setdefault("options", {}).__setitem__("index_always_on_top", val),
+        )
 
     ttk.Checkbutton(title_row, text="窗口置顶", variable=topmost_var, command=on_toggle_topmost).pack(side=tk.RIGHT)
 
@@ -200,13 +204,14 @@ def run_category_index_ui(data_dir: Path) -> int:
 
     def do_refresh(show_feedback: bool = True) -> None:
         nonlocal config
-        config = load_config(data_dir)
-        if not is_vault_configured(config):
-            populate_tree()
-            return
-        report = sync_directories(config)
-        if report.changed:
-            save_config(config, data_dir)
+        with data_file_lock(data_dir, "config"):
+            config = load_config(data_dir)
+            if not is_vault_configured(config):
+                populate_tree()
+                return
+            report = sync_directories(config)
+            if report.changed:
+                save_config(config, data_dir)
         if report.has_pending_confirmations:
             show_rename_dialog(config, report, data_dir, parent=root)
             config = load_config(data_dir)
@@ -222,9 +227,12 @@ def run_category_index_ui(data_dir: Path) -> int:
             tree.item(iid, open=expanded)
 
     def on_archive_now() -> None:
-        ok, _reply = send_daemon_command(data_dir, IPC_CMD_RUN_ARCHIVE, expect_reply=False)
+        ok, reply = send_daemon_command(data_dir, IPC_CMD_RUN_ARCHIVE, expect_reply=True)
         if ok:
-            show_toast("已触发归档，请查看右下角通知", kind="success")
+            if reply.get("busy"):
+                show_toast("后台正在执行上一次任务，请稍候…", kind="warn")
+            else:
+                show_toast("已触发归档，请查看右下角通知", kind="success")
         else:
             show_toast("后台服务未运行，请先启动主程序后再使用一键归档", kind="warn")
 

@@ -9,13 +9,20 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import sys
+import time
 import uuid
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from pka.core.paths import atomic_write_text
+
 WM_COPYDATA = 0x004A
+
+_REPLY_ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
+_REPLY_FILENAME_RE = re.compile(r"^\.ipc_reply_[0-9a-f]{8,32}\.json$")
 
 IPC_CMD_APPLY_HOTKEYS = 1
 IPC_CMD_RELOAD_CONFIG = 2
@@ -61,6 +68,82 @@ def find_daemon_hwnd(data_dir: Path) -> int:
     return int(hwnd or 0)
 
 
+def resolve_safe_ipc_reply_path(data_dir: Path, payload: dict[str, Any]) -> Path | None:
+    """Resolve and strictly validate an IPC reply path confined to ``data_dir``.
+
+    Prevents arbitrary local file overwrites via forged ``WM_COPYDATA`` payloads
+    by accepting only a strict hex ``_reply_id`` or a strictly validated filename
+    directly inside ``data_dir`` (never following symlinks or parent traversal).
+    """
+    base_dir = data_dir.resolve()
+
+    reply_id = payload.get("_reply_id")
+    if isinstance(reply_id, str):
+        if not _REPLY_ID_RE.fullmatch(reply_id):
+            return None
+        candidate = base_dir / f".ipc_reply_{reply_id}.json"
+        if candidate.is_symlink() or candidate.parent != base_dir:
+            return None
+        return candidate
+
+    raw_path = payload.get("_reply_path")
+    if isinstance(raw_path, str) and raw_path and "\x00" not in raw_path:
+        raw_p = Path(raw_path)
+        if raw_p.is_symlink():
+            return None
+        try:
+            resolved = raw_p.resolve(strict=False)
+        except OSError:
+            return None
+        if resolved.parent != base_dir:
+            return None
+        if not _REPLY_FILENAME_RE.fullmatch(resolved.name):
+            return None
+        if resolved.is_symlink():
+            return None
+        return resolved
+
+    return None
+
+
+def write_ipc_reply(data_dir: Path, payload: dict[str, Any], reply: dict[str, Any]) -> bool:
+    """Safely persist a validated IPC reply JSON inside ``data_dir``."""
+    target = resolve_safe_ipc_reply_path(data_dir, payload)
+    if target is None:
+        return False
+    try:
+        if target.is_symlink():
+            return False
+        atomic_write_text(target, json.dumps(reply, ensure_ascii=False))
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_stale_ipc_replies(data_dir: Path, max_age_seconds: float = 60.0) -> int:
+    """Remove orphaned ``.ipc_reply_*.json`` files older than ``max_age_seconds``."""
+    if not data_dir.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    try:
+        for entry in os.scandir(data_dir):
+            if not _REPLY_FILENAME_RE.fullmatch(entry.name):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if (now - st.st_mtime) >= max_age_seconds:
+                    os.unlink(entry.path)
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
+
+
 def send_daemon_command(
     data_dir: Path,
     command: int,
@@ -78,8 +161,9 @@ def send_daemon_command(
     body = dict(payload or {})
     reply_path: Path | None = None
     if expect_reply:
-        reply_path = data_dir / f".ipc_reply_{uuid.uuid4().hex[:8]}.json"
-        body["_reply_path"] = str(reply_path)
+        reply_id = uuid.uuid4().hex[:16]
+        reply_path = data_dir.resolve() / f".ipc_reply_{reply_id}.json"
+        body["_reply_id"] = reply_id
 
     raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
     buf = ctypes.create_string_buffer(raw_bytes)

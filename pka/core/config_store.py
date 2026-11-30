@@ -8,9 +8,9 @@ import os
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from pka.core.paths import get_config_path
+from pka.core.paths import atomic_write_text, data_file_lock, get_config_path
 
 CONFIG_VERSION = 1
 
@@ -104,12 +104,7 @@ def _normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
-def load_config(data_dir: Path) -> dict[str, Any]:
-    """Load config.json from ``data_dir``, or return a clean default config.
-
-    If config.json exists but is corrupted, a timestamped backup is preserved
-    so historical category codes are never silently lost.
-    """
+def _load_config_unlocked(data_dir: Path) -> dict[str, Any]:
     path = get_config_path(data_dir)
     if not path.is_file():
         return create_default_config()
@@ -127,16 +122,43 @@ def load_config(data_dir: Path) -> dict[str, Any]:
         return create_default_config()
 
 
-def save_config(config: dict[str, Any], data_dir: Path) -> Path:
-    """Atomically persist config.json to ``data_dir``."""
+def _save_config_unlocked(config: dict[str, Any], data_dir: Path) -> tuple[Path, dict[str, Any]]:
     data_dir.mkdir(parents=True, exist_ok=True)
     normalized = _normalize_config(config)
     path = get_config_path(data_dir)
-    tmp_path = path.with_suffix(".json.tmp")
     payload = json.dumps(normalized, ensure_ascii=False, indent=2) + "\n"
-    tmp_path.write_text(payload, encoding="utf-8")
-    os.replace(tmp_path, path)
-    return path
+    atomic_write_text(path, payload)
+    return path, normalized
+
+
+def load_config(data_dir: Path) -> dict[str, Any]:
+    """Load config.json from ``data_dir``, or return a clean default config.
+
+    If config.json exists but is corrupted, a timestamped backup is preserved
+    so historical category codes are never silently lost.
+    """
+    with data_file_lock(data_dir, "config"):
+        return _load_config_unlocked(data_dir)
+
+
+def save_config(config: dict[str, Any], data_dir: Path) -> Path:
+    """Atomically persist config.json to ``data_dir`` under a cross-process lock."""
+    with data_file_lock(data_dir, "config"):
+        path, _normalized = _save_config_unlocked(config, data_dir)
+        return path
+
+
+def update_config(data_dir: Path, updater: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    """Atomically load, mutate, and save config.json under a single cross-process lock.
+
+    Prevents stale UI snapshots from overwriting concurrent changes made by
+    another window or the background daemon (lost updates).
+    """
+    with data_file_lock(data_dir, "config"):
+        cfg = _load_config_unlocked(data_dir)
+        updater(cfg)
+        _path, normalized = _save_config_unlocked(cfg, data_dir)
+        return normalized
 
 
 def is_vault_configured(config: dict[str, Any]) -> bool:
